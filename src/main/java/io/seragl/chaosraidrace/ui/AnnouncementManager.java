@@ -1,5 +1,6 @@
 package io.seragl.chaosraidrace.ui;
 
+import io.seragl.chaosraidrace.config.GameConfig;
 import net.minecraft.core.Holder;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.game.ClientboundSetSubtitleTextPacket;
@@ -64,15 +65,23 @@ public final class AnnouncementManager {
      * ゲーム開始演出を表示する。
      */
     public void showGameStart(MinecraftServer server) {
-        showTitle(server, "§a§lゲームスタート！", "§f5分間で準備を整えろ！");
+        showTitle(server, "§a§lゲームスタート！", "§f" + GameConfig.PREP_MINUTES + "分間で準備を整えろ！");
         playSound(server, SoundEvents.PLAYER_LEVELUP, 1.0f, 1.0f);
     }
 
     /**
-     * ゲーム終了演出を表示する。
+     * ゲーム終了演出を表示する。勝者はこの後の結果発表まで伏せる。
      */
-    public void showGameEnd(MinecraftServer server, String winnerTeamName) {
-        showTitle(server, "§6§l【GAME SET】", "§f" + winnerTeamName + " の勝利！");
+    public void showGameEnd(MinecraftServer server) {
+        showTitle(server, "§6§l【GAME SET】", "§f集計中……");
+        playSound(server, SoundEvents.UI_TOAST_CHALLENGE_COMPLETE, 1.0f, 1.0f);
+    }
+
+    /**
+     * 優勝チームを発表する。
+     */
+    public void showWinner(MinecraftServer server, String winnerText) {
+        showTitle(server, "§6§l" + winnerText, "§fの勝利！");
         playSound(server, SoundEvents.UI_TOAST_CHALLENGE_COMPLETE, 1.0f, 1.0f);
     }
 

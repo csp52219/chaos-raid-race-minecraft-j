@@ -16,6 +16,13 @@ public final class TeamManager {
     private final Map<UUID, String> playerTeamMap = new HashMap<>();
 
     /**
+     * チームマネージャーを生成する。ゲーム開始前から編成できるよう、チームはこの時点で用意する。
+     */
+    public TeamManager() {
+        initialize();
+    }
+
+    /**
      * デフォルトの3チームを初期化する。
      */
     public void initialize() {
@@ -109,12 +116,33 @@ public final class TeamManager {
      * 全チーム編成をリセットする。
      */
     public void resetAll() {
-        playerTeamMap.clear();
-        teams.values().forEach(team -> {
-            team.getMembers().forEach(uuid -> {}); // iterate to clear
-            team.resetScores();
-        });
         initialize();
+    }
+
+    /**
+     * 編成を維持したまま、全チームのスコアだけをリセットする。
+     */
+    public void resetScores() {
+        teams.values().forEach(GameTeam::resetScores);
+    }
+
+    /**
+     * 2人が同じチームに所属しているかどうか。
+     */
+    public boolean isSameTeam(UUID a, UUID b) {
+        String teamId = playerTeamMap.get(a);
+        return teamId != null && teamId.equals(playerTeamMap.get(b));
+    }
+
+    /**
+     * 単独首位のチームを返す。同点首位の場合は空。
+     */
+    public Optional<GameTeam> getSoleLeader() {
+        List<GameTeam> ranked = getTeamsRanked();
+        if (ranked.size() < 2 || ranked.get(0).getTotalScore() == ranked.get(1).getTotalScore()) {
+            return Optional.empty();
+        }
+        return Optional.of(ranked.getFirst());
     }
 
     /**
@@ -122,6 +150,7 @@ public final class TeamManager {
      */
     public Optional<GameTeam> getLowestScoreTeam() {
         return teams.values().stream()
+                .filter(team -> !team.getMembers().isEmpty())
                 .min(Comparator.comparingInt(GameTeam::getTotalScore));
     }
 

@@ -109,6 +109,14 @@ public final class ScoreManager {
     }
 
     /**
+     * 倍率をすべて初期状態に戻す。
+     */
+    public void reset() {
+        lateGameMultiplierActive = false;
+        happyMobActive = false;
+    }
+
+    /**
      * 現在の倍率を計算する。
      */
     private double getMultiplier() {

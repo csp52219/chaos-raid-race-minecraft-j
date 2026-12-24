@@ -2,6 +2,8 @@ package io.seragl.chaosraidrace.chaos;
 
 import io.seragl.chaosraidrace.ChaosRaidRace;
 import io.seragl.chaosraidrace.chaos.rules.*;
+import io.seragl.chaosraidrace.base.BaseProtectionManager;
+import io.seragl.chaosraidrace.config.CompetitiveConfig;
 import io.seragl.chaosraidrace.config.GameConfig;
 import io.seragl.chaosraidrace.game.GamePhase;
 import io.seragl.chaosraidrace.game.GameTimer;
@@ -14,6 +16,7 @@ import net.minecraft.sounds.SoundEvents;
 import net.minecraft.sounds.SoundSource;
 
 import java.util.*;
+import java.util.function.Consumer;
 
 /**
  * カオスルールの抽選・発動・終了を管理するマネージャー。
@@ -25,152 +28,175 @@ public final class ChaosRuleManager {
             {"pacifist", "arrow_rain"}
     };
 
+    /** ルール選択を始めるタイミング（切り替えの何tick前か） */
+    private static final int DRAFT_LEAD_TICKS = 60 * 20;
+    /** 予告を出すタイミング（切り替えの何tick前か） */
+    private static final int PREVIEW_LEAD_TICKS = 30 * 20;
+
+    /**
+     * ルールの開始・終了を受け取るリスナー。
+     */
+    public interface Listener {
+        /** ルールが発動した。 */
+        void onActivated(MinecraftServer server, List<ChaosRule> rules);
+
+        /** ルールが時間どおりに終わる。効果はまだ有効。 */
+        void onNaturalEnd(MinecraftServer server, List<ChaosRule> rules);
+    }
+
     private final GameTimer timer;
+    private final RuleDraft draft;
+    private final Listener listener;
     private final List<ChaosRule> allRules = new ArrayList<>();
     private final Deque<ChaosRule> rulePool = new ArrayDeque<>();
     private final List<ChaosRule> activeRules = new ArrayList<>();
+    private final ChaosRule normalRule = new NormalRule();
     private final Random random = new Random();
 
     // ルール切り替え管理
     private int nextRuleChangeTick = 0;
-    private boolean previewSent = false;
-    private boolean countdownStarted = false;
-    private List<ChaosRule> nextRules = new ArrayList<>();
+    private boolean draftDone = false;
+    private boolean prepared = false;
+    private final List<ChaosRule> nextRules = new ArrayList<>();
 
-    public ChaosRuleManager(GameTimer timer) {
+    public ChaosRuleManager(GameTimer timer, RuleDraft draft, BaseProtectionManager baseProtection,
+                            Consumer<ServerPlayer> onStillnessExplosion, Listener listener) {
         this.timer = timer;
-        initializeRules();
-    }
-
-    /**
-     * 全ルールを初期化する。
-     */
-    private void initializeRules() {
-        allRules.add(new StopAndDieRule());
-        allRules.add(new ViewLockRule());
-        allRules.add(new PacifistRule());
-        allRules.add(new InventoryShuffleRule());
-        allRules.add(new ArrowRainRule());
-        allRules.add(new LowGravityRule());
-        allRules.add(new ChainBreakRule());
-        allRules.add(new RandomDropRule());
-        allRules.add(new GlowingRule());
-        allRules.add(new AlchemyRule());
-        allRules.add(new SprintXpRule());
-        allRules.add(new HappyMobRule());
-        // Normalは20%の確率で追加
-        if (random.nextDouble() < GameConfig.NORMAL_RULE_WEIGHT) {
-            allRules.add(new NormalRule());
-        }
-    }
-
-    /**
-     * ルールプールをリシャッフルする。
-     */
-    private void reshufflePool() {
-        List<ChaosRule> shuffled = new ArrayList<>(allRules);
-        Collections.shuffle(shuffled, random);
-        rulePool.clear();
-        rulePool.addAll(shuffled);
-        ChaosRaidRace.LOGGER.info("カオスルールプールをリシャッフルしました（{}個）", shuffled.size());
+        this.draft = draft;
+        this.listener = listener;
+        allRules.addAll(List.of(
+                new StopAndDieRule(baseProtection, onStillnessExplosion),
+                new ViewLockRule(), new PacifistRule(), new InventoryShuffleRule(),
+                new ArrowRainRule(), new LowGravityRule(), new ChainBreakRule(),
+                new RandomDropRule(), new GlowingRule(), new AlchemyRule(),
+                new SprintXpRule(), new HappyMobRule()));
     }
 
     /**
      * ルールを開始する（ゲーム開始時に呼ぶ）。
      */
     public void start() {
-        reshufflePool();
-        // 準備フェーズ後の最初のルール変更タイミング
-        nextRuleChangeTick = GameConfig.PREP_MINUTES * 60 * 20;
-        previewSent = false;
-        countdownStarted = false;
+        rulePool.clear();
+        scheduleNext(GameConfig.PREP_MINUTES * 60 * 20);
+    }
+
+    /**
+     * GMが時刻を動かした後に、次の切り替え時刻を合わせ直す。
+     */
+    public void resync() {
+        int prepEnd = GameConfig.PREP_MINUTES * 60 * 20;
+        scheduleNext(Math.max(prepEnd, timer.getElapsedTicks() + PREVIEW_LEAD_TICKS));
+    }
+
+    private void scheduleNext(int tick) {
+        nextRuleChangeTick = tick;
+        prepared = false;
+        draftDone = false;
         nextRules.clear();
+        draft.cancel();
     }
 
     /**
      * 毎ティック処理。
      */
     public void tick(MinecraftServer server) {
-        int currentTick = timer.getElapsedTicks();
         GamePhase phase = timer.getCurrentPhase();
+        if (phase == GamePhase.FINAL || phase == GamePhase.ENDED) return;
 
-        // 準備フェーズ・最終フェーズ・終了時はルール発動しない
-        if (phase == GamePhase.PREPARATION || phase == GamePhase.FINAL || phase == GamePhase.ENDED) {
-            return;
-        }
-
-        // アクティブルールのtick処理
         for (ChaosRule rule : activeRules) {
             rule.tick(server);
         }
 
-        // 次のルール変更までの管理
-        int ticksUntilChange = nextRuleChangeTick - currentTick;
-        int secondsUntilChange = ticksUntilChange / 20;
-
-        // T-30秒: 予告
-        if (secondsUntilChange == 30 && !previewSent) {
-            prepareNextRules(phase);
-            showPreview(server);
-            previewSent = true;
-        }
-
-        // T-10秒: カウントダウン開始
-        if (secondsUntilChange <= 10 && secondsUntilChange > 0 && !countdownStarted) {
-            countdownStarted = true;
-        }
-
-        // カウントダウン中の毎秒表示
-        if (countdownStarted && secondsUntilChange > 0 && secondsUntilChange <= 10
-                && ticksUntilChange % 20 == 0) {
-            showCountdown(server, secondsUntilChange);
-        }
-
-        // T-0: ルール発動
-        if (currentTick == nextRuleChangeTick) {
-            activateNextRules(server);
-        }
-
-        // 残り30秒警告（アクティブルール終了30秒前）
-        int ruleEndTick = nextRuleChangeTick;
-        if (!activeRules.isEmpty() && (ruleEndTick - currentTick) == 30 * 20) {
+        int ticksUntilChange = nextRuleChangeTick - timer.getElapsedTicks();
+        if (!activeRules.isEmpty() && ticksUntilChange == PREVIEW_LEAD_TICKS) {
             showWarning30s(server);
+        }
+        // 最終フェーズに入る切り替えでは新しいルールを出さない
+        if (nextRuleChangeTick >= GameConfig.FINAL_PHASE_START_MINUTES * 60 * 20) return;
+
+        if (!draftDone && !prepared && ticksUntilChange <= DRAFT_LEAD_TICKS) {
+            draftDone = true;
+            openDraft(server);
+        }
+        if (!prepared && ticksUntilChange <= PREVIEW_LEAD_TICKS) {
+            prepareNextRules(server);
+            showPreview(server);
+        }
+        if (ticksUntilChange > 0 && ticksUntilChange <= 200 && ticksUntilChange % 20 == 0) {
+            showCountdown(server, ticksUntilChange / 20);
+        }
+        if (ticksUntilChange <= 0) {
+            activateNextRules(server);
         }
     }
 
     /**
-     * 次のルールを抽選する。
+     * 最下位チームによるルール選択を始める。
      */
-    private void prepareNextRules(GamePhase phase) {
+    private void openDraft(MinecraftServer server) {
+        boolean started = timer.getElapsedMinutes() >= CompetitiveConfig.ruleDraftStartMinute;
+        if (!CompetitiveConfig.ruleDraftEnabled || !started) return;
+        List<ChaosRule> options = new ArrayList<>();
+        refillPool(3);
+        for (ChaosRule rule : rulePool) {
+            if (options.size() < 3 && !activeRules.contains(rule)) options.add(rule);
+        }
+        draft.open(server, options);
+    }
+
+    /**
+     * 次のルールを決める。
+     */
+    private void prepareNextRules(MinecraftServer server) {
+        prepared = true;
         nextRules.clear();
 
-        // プールが空ならリシャッフル
-        if (rulePool.isEmpty()) reshufflePool();
-
-        ChaosRule first = rulePool.poll();
-        if (first == null) return;
-        nextRules.add(first);
-
-        // 後半は2枚同時
-        boolean dualRule = (phase == GamePhase.MIDDLE || phase == GamePhase.LATE);
-        if (dualRule && !first.getId().equals("normal")) {
-            // 2枚目を抽選（禁止ペアチェック）
-            for (int retry = 0; retry < 3; retry++) {
-                if (rulePool.isEmpty()) reshufflePool();
-                ChaosRule second = rulePool.peek();
-                if (second == null) break;
-
-                if (!isForbiddenPair(first.getId(), second.getId())
-                        && !second.getId().equals("normal")) {
-                    rulePool.poll();
-                    nextRules.add(second);
-                    break;
-                }
-                // 禁止ペアの場合はスキップしてリトライ
-                rulePool.poll();
-                rulePool.addLast(second);
-            }
+        Optional<ChaosRule> chosen = draft.close(server);
+        if (chosen.isPresent()) {
+            rulePool.remove(chosen.get());
+            nextRules.add(chosen.get());
+        } else if (random.nextDouble() < GameConfig.NORMAL_RULE_WEIGHT && !activeRules.contains(normalRule)) {
+            nextRules.add(normalRule); // Normalは常に単体発動
+            return;
+        } else {
+            drawRule(null).ifPresent(nextRules::add);
         }
+
+        // 発動する時刻が後半なら2枚同時
+        boolean dual = nextRuleChangeTick >= GameConfig.DUAL_RULE_START_MINUTES * 60 * 20;
+        if (dual && !nextRules.isEmpty()) {
+            drawRule(nextRules.getFirst()).ifPresent(nextRules::add);
+        }
+    }
+
+    /**
+     * プールから1枚引く。発動中のルールと禁止ペアは避ける。
+     *
+     * @param partner 同時に発動するルール（1枚目を引く場合はnull）
+     */
+    private Optional<ChaosRule> drawRule(ChaosRule partner) {
+        for (int attempt = 0; attempt < 2; attempt++) {
+            for (ChaosRule rule : rulePool) {
+                if (activeRules.contains(rule) || rule == partner) continue;
+                if (partner != null && isForbiddenPair(partner.getId(), rule.getId())) continue;
+                rulePool.remove(rule);
+                return Optional.of(rule);
+            }
+            refillPool(allRules.size());
+        }
+        return Optional.empty();
+    }
+
+    /**
+     * 残りが少なければ、プールに無いルールをシャッフルして末尾に足す。
+     */
+    private void refillPool(int required) {
+        long usable = rulePool.stream().filter(r -> !activeRules.contains(r)).count();
+        if (usable >= required) return;
+        List<ChaosRule> missing = new ArrayList<>(allRules);
+        missing.removeAll(rulePool);
+        Collections.shuffle(missing, random);
+        rulePool.addAll(missing);
     }
 
     /**
@@ -226,7 +252,7 @@ public final class ChaosRuleManager {
      */
     private void activateNextRules(MinecraftServer server) {
         // 現在のルールを終了
-        deactivateCurrentRules(server);
+        endCurrentRules(server, true);
 
         // 新ルールを発動
         activeRules.addAll(nextRules);
@@ -257,11 +283,9 @@ public final class ChaosRuleManager {
                     1.0f, 1.0f, player.level().getRandom().nextLong()));
         }
 
-        // 次のルール変更を5分後にセット
-        nextRuleChangeTick = timer.getElapsedTicks() + (GameConfig.CHAOS_RULE_DURATION_MINUTES * 60 * 20);
-        previewSent = false;
-        countdownStarted = false;
-        nextRules.clear();
+        // 次のルール変更をセット
+        scheduleNext(timer.getElapsedTicks() + GameConfig.CHAOS_RULE_DURATION_MINUTES * 60 * 20);
+        listener.onActivated(server, List.copyOf(activeRules));
 
         ChaosRaidRace.LOGGER.info("カオスルール発動: {}", activeRules.stream()
                 .map(ChaosRule::getName).toList());
@@ -269,8 +293,14 @@ public final class ChaosRuleManager {
 
     /**
      * 現在のルールを終了する。
+     *
+     * @param natural 時間どおりの終了ならtrue。GMによる中断・リセットならfalse
      */
-    public void deactivateCurrentRules(MinecraftServer server) {
+    private void endCurrentRules(MinecraftServer server, boolean natural) {
+        if (natural && !activeRules.isEmpty()) {
+            listener.onNaturalEnd(server, List.copyOf(activeRules));
+            activeRules.forEach(rule -> rule.onNaturalEnd(server));
+        }
         for (ChaosRule rule : activeRules) {
             rule.deactivate(server);
         }
@@ -302,13 +332,14 @@ public final class ChaosRuleManager {
      * ルールを強制発動する（GMコマンド用）。
      */
     public void forceActivateRule(MinecraftServer server, String ruleId) {
-        deactivateCurrentRules(server);
-        allRules.stream()
+        endCurrentRules(server, false);
+        getAllRules().stream()
                 .filter(r -> r.getId().equals(ruleId))
                 .findFirst()
                 .ifPresent(rule -> {
                     activeRules.add(rule);
                     rule.activate(server);
+                    listener.onActivated(server, List.of(rule));
                     ChaosRaidRace.LOGGER.info("ルールを強制発動: {}", rule.getName());
                 });
     }
@@ -317,10 +348,8 @@ public final class ChaosRuleManager {
      * 現在のルールをスキップする（GMコマンド用）。
      */
     public void skipCurrentRule(MinecraftServer server) {
-        deactivateCurrentRules(server);
-        nextRuleChangeTick = timer.getElapsedTicks() + 30 * 20; // 30秒後に次のルール
-        previewSent = false;
-        countdownStarted = false;
+        endCurrentRules(server, false);
+        resync(); // 30秒後に次のルール
         ChaosRaidRace.LOGGER.info("現在のルールをスキップしました");
     }
 
@@ -333,16 +362,42 @@ public final class ChaosRuleManager {
 
     /**
      * 全停止する。
+     *
+     * @param natural 最終フェーズ突入による終了ならtrue。リセットならfalse
      */
-    public void stopAll(MinecraftServer server) {
-        deactivateCurrentRules(server);
+    public void stopAll(MinecraftServer server, boolean natural) {
+        endCurrentRules(server, natural);
         nextRules.clear();
+        draft.cancel();
+    }
+
+    /**
+     * 次のルールに切り替わるまでの秒数を返す。
+     */
+    public int getSecondsUntilChange() {
+        return Math.max(0, (nextRuleChangeTick - timer.getElapsedTicks()) / 20);
+    }
+
+    /**
+     * 予告済みの次のルール名を返す。まだ決まっていなければ空文字。
+     */
+    public String getNextRuleNames() {
+        return String.join(" + ", nextRules.stream().map(ChaosRule::getName).toList());
+    }
+
+    /**
+     * 指定型のルールが発動中なら返す。
+     */
+    public <T extends ChaosRule> Optional<T> getActive(Class<T> type) {
+        return activeRules.stream().filter(type::isInstance).map(type::cast).findFirst();
     }
 
     /**
      * ルール全一覧を返す。
      */
     public List<ChaosRule> getAllRules() {
-        return Collections.unmodifiableList(allRules);
+        List<ChaosRule> rules = new ArrayList<>(allRules);
+        rules.add(normalRule);
+        return rules;
     }
 }

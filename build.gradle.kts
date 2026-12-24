@@ -54,3 +54,13 @@ tasks.processResources {
 loom {
     serverOnlyMinecraftJar()
 }
+
+// GameTest: 実際の Minecraft サーバー上でゲーム進行を検証する（./gradlew runGameTest）
+fabricApi {
+    configureTests {
+        createSourceSet.set(true)
+        modId.set("chaos-raid-race-test")
+        enableGameTests.set(true)
+        enableClientGameTests.set(false)
+    }
+}

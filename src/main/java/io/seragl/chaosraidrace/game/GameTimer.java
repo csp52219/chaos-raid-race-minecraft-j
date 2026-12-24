@@ -1,6 +1,7 @@
 package io.seragl.chaosraidrace.game;
 
 import io.seragl.chaosraidrace.ChaosRaidRace;
+import io.seragl.chaosraidrace.config.CompetitiveConfig;
 import io.seragl.chaosraidrace.config.GameConfig;
 
 /**
@@ -133,7 +134,7 @@ public final class GameTimer {
         if (!running) return GamePhase.WAITING;
         if (minutes < GameConfig.PREP_MINUTES) return GamePhase.PREPARATION;
         if (minutes < GameConfig.DUAL_RULE_START_MINUTES) return GamePhase.EARLY;
-        if (minutes < 80) return GamePhase.MIDDLE;
+        if (minutes < CompetitiveConfig.latePhaseMinute) return GamePhase.MIDDLE;
         if (minutes < GameConfig.FINAL_PHASE_START_MINUTES) return GamePhase.LATE;
         if (minutes < GameConfig.TOTAL_MINUTES) return GamePhase.FINAL;
         return GamePhase.ENDED;

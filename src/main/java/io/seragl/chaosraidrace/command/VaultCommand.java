@@ -110,6 +110,11 @@ public final class VaultCommand {
                             return 1;
                         }))
 
+                // /shop fragments
+                .then(Commands.literal("fragments")
+                        .executes(ctx -> ctx.getSource().getEntity() instanceof ServerPlayer player
+                                && gm.getShopManager().exchangeFragments(player) ? 1 : 0))
+
                 // /shop buy <itemId>
                 .then(Commands.literal("buy")
                         .then(Commands.argument("item", StringArgumentType.word())
@@ -121,10 +126,10 @@ public final class VaultCommand {
                                     String itemId = StringArgumentType.getString(ctx, "item");
 
                                     // アクセス制限チェック（拠点内 or リスポーン直後）
-                                    if (!gm.getBaseProtection().isPlayerInOwnBase(player)
+                                    if (!gm.canUseShop(player)
                                             && !player.permissions().hasPermission(net.minecraft.server.permissions.Permissions.COMMANDS_GAMEMASTER)) {
                                         player.sendSystemMessage(Component.literal(
-                                                "§cショップは自チームの拠点内でのみ利用可能です"));
+                                                "§cショップは自拠点内・エンドの自陣・リスポーン直後10秒だけ使えます"));
                                         return 0;
                                     }
 
@@ -132,5 +137,19 @@ public final class VaultCommand {
                                     return success ? 1 : 0;
                                 })))
         );
+    }
+
+    /**
+     * /rule コマンド（最下位チームのルール選択）を登録する。
+     */
+    public static void registerRule(CommandDispatcher<CommandSourceStack> dispatcher, GameManager gm) {
+        dispatcher.register(Commands.literal("rule")
+                .then(Commands.literal("pick")
+                        .then(Commands.argument("number", IntegerArgumentType.integer(1))
+                                .executes(ctx -> {
+                                    if (!(ctx.getSource().getEntity() instanceof ServerPlayer player)) return 0;
+                                    gm.getRuleDraft().vote(player, IntegerArgumentType.getInteger(ctx, "number"));
+                                    return 1;
+                                }))));
     }
 }

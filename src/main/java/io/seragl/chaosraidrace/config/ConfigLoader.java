@@ -99,7 +99,6 @@ public final class ConfigLoader {
         JsonObject fp = getObject(root, "finalPhase");
         GameConfig.PVP_KILL_SCORE_TOTAL = getInt(fp, "pvpKillScoreTotal", GameConfig.PVP_KILL_SCORE_TOTAL);
         GameConfig.PVP_KILL_SCORE_WALLET = getInt(fp, "pvpKillScoreWallet", GameConfig.PVP_KILL_SCORE_WALLET);
-        GameConfig.KILL_STREAK_BONUS = getInt(fp, "killStreakBonus", GameConfig.KILL_STREAK_BONUS);
         GameConfig.ENDER_DRAGON_LAST_HIT_TOTAL = getInt(fp, "enderDragonLastHitTotal", GameConfig.ENDER_DRAGON_LAST_HIT_TOTAL);
         GameConfig.ENDER_DRAGON_LAST_HIT_WALLET = getInt(fp, "enderDragonLastHitWallet", GameConfig.ENDER_DRAGON_LAST_HIT_WALLET);
         GameConfig.CRYSTAL_KILL_TOTAL = getInt(fp, "crystalKillTotal", GameConfig.CRYSTAL_KILL_TOTAL);
@@ -133,6 +132,9 @@ public final class ConfigLoader {
         GameConfig.TEAM_BASE_CENTERS = loadBlockPosMap(coords, "teamBaseCenters", GameConfig.TEAM_BASE_CENTERS);
         GameConfig.TEAM_BED_POSITIONS = loadBlockPosMap(coords, "teamBedPositions", GameConfig.TEAM_BED_POSITIONS);
         GameConfig.END_RESPAWN_CANDIDATES = loadBlockPosList(coords, "endRespawnCandidates", GameConfig.END_RESPAWN_CANDIDATES);
+
+        // 競技性・物語性
+        CompetitiveConfig.load(getObject(root, "competitive"));
     }
 
     // ======== GameConfig → JSON ========
@@ -181,7 +183,6 @@ public final class ConfigLoader {
         JsonObject fp = new JsonObject();
         fp.addProperty("pvpKillScoreTotal", GameConfig.PVP_KILL_SCORE_TOTAL);
         fp.addProperty("pvpKillScoreWallet", GameConfig.PVP_KILL_SCORE_WALLET);
-        fp.addProperty("killStreakBonus", GameConfig.KILL_STREAK_BONUS);
         fp.addProperty("enderDragonLastHitTotal", GameConfig.ENDER_DRAGON_LAST_HIT_TOTAL);
         fp.addProperty("enderDragonLastHitWallet", GameConfig.ENDER_DRAGON_LAST_HIT_WALLET);
         fp.addProperty("crystalKillTotal", GameConfig.CRYSTAL_KILL_TOTAL);
@@ -221,6 +222,9 @@ public final class ConfigLoader {
         coords.add("teamBedPositions", saveBlockPosMap(GameConfig.TEAM_BED_POSITIONS));
         coords.add("endRespawnCandidates", saveBlockPosList(GameConfig.END_RESPAWN_CANDIDATES));
         root.add("coordinates", coords);
+
+        // 競技性・物語性
+        root.add("competitive", CompetitiveConfig.toJson());
 
         return root;
     }

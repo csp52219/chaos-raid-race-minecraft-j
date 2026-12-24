@@ -1,13 +1,14 @@
 package io.seragl.chaosraidrace.chaos.rules;
 
 import io.seragl.chaosraidrace.chaos.ChaosRule;
+import io.seragl.chaosraidrace.config.CompetitiveConfig;
+import net.minecraft.world.entity.projectile.arrow.AbstractArrow;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.projectile.arrow.Arrow;
-import net.minecraft.world.level.LightLayer;
 
 /**
  * 「お空からのお仕置き」ルール。
@@ -29,7 +30,7 @@ public final class ArrowRainRule implements ChaosRule {
     public String getTitleText() { return "§c§l弓矢の雨"; }
 
     @Override
-    public String getSubtitleText() { return "§f空から矢が降ってくる！屋根を探せ！"; }
+    public String getSubtitleText() { return "§f空から矢が降ってくる！刺さった矢は拾えるぞ！"; }
 
     @Override
     public void activate(MinecraftServer server) { tickCounter = 0; }
@@ -45,9 +46,9 @@ public final class ArrowRainRule implements ChaosRule {
             ServerLevel level = (ServerLevel) player.level();
             BlockPos pos = player.blockPosition();
 
-            // 空が見える場所（SkyLight が届く）かチェック
-            if (level.getBrightness(LightLayer.SKY, pos.above(2)) > 0) {
-                // プレイヤーの上方に矢をスポーン
+            // 空が見える場所にいるときだけ降らせる
+            if (!level.canSeeSky(pos.above())) continue;
+            for (int i = 0; i < CompetitiveConfig.arrowRainPerSecond; i++) {
                 double x = player.getX() + (level.getRandom().nextDouble() - 0.5) * 6;
                 double z = player.getZ() + (level.getRandom().nextDouble() - 0.5) * 6;
                 double y = player.getY() + 20;
@@ -56,6 +57,8 @@ public final class ArrowRainRule implements ChaosRule {
                 arrow.setPos(x, y, z);
                 arrow.setDeltaMovement(0, -2.0, 0);
                 arrow.setBaseDamage(2.0);
+                // 地面に刺さった矢は拾える。危険を冒して矢を集める時間にするため
+                arrow.pickup = AbstractArrow.Pickup.ALLOWED;
                 level.addFreshEntity(arrow);
             }
         }

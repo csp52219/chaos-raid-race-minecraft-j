@@ -57,8 +57,6 @@ public final class GameConfig {
     public static int PVP_KILL_SCORE_TOTAL = 150;
     /** PvPキルポイント（消費） */
     public static int PVP_KILL_SCORE_WALLET = 150;
-    /** 連続キルボーナス加算値 */
-    public static int KILL_STREAK_BONUS = 50;
     /** エンドラ討伐ラストヒット（累計） */
     public static int ENDER_DRAGON_LAST_HIT_TOTAL = 1500;
     /** エンドラ討伐ラストヒット（消費） */

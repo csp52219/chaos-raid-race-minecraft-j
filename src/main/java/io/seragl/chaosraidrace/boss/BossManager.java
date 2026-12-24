@@ -1,6 +1,8 @@
 package io.seragl.chaosraidrace.boss;
 
 import io.seragl.chaosraidrace.ChaosRaidRace;
+import io.seragl.chaosraidrace.base.BaseProtectionManager;
+import io.seragl.chaosraidrace.highlight.HighlightLog;
 import io.seragl.chaosraidrace.config.GameConfig;
 import io.seragl.chaosraidrace.score.ScoreManager;
 import io.seragl.chaosraidrace.team.GameTeam;
@@ -16,9 +18,12 @@ import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.entity.EntitySpawnReason;
 import net.minecraft.world.entity.EntityType;
-import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.Mob;
+import net.minecraft.world.entity.ai.attributes.Attribute;
 import net.minecraft.world.entity.ai.attributes.Attributes;
+import net.minecraft.world.entity.monster.warden.Warden;
+import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
@@ -36,6 +41,9 @@ public final class BossManager {
     private record BossInfo(EntityType<? extends Mob> entityType, float scale, double health,
                             String name, int totalPt, int walletPt) {}
 
+    /** ウォーデンの暗闇エフェクトの半径 */
+    private static final double DARKNESS_RADIUS = 8;
+
     private static final BossInfo[] BOSSES = {
             new BossInfo(EntityType.ZOMBIE, 3.0f, 300, "巨大ゾンビ", 500, 1000),
             new BossInfo(EntityType.RAVAGER, 3.0f, 450, "巨大ラヴェジャー", 800, 1500),
@@ -45,80 +53,102 @@ public final class BossManager {
     private final TeamManager teamManager;
     private final ScoreManager scoreManager;
     private final AnnouncementManager announcements;
-    private LivingEntity currentBoss = null;
+    private final HighlightLog highlights;
+    private final BossGuard guard;
+    private Mob currentBoss = null;
     private int currentBossIndex = -1;
+    private float lastHealth = 0;
     private final Map<String, Double> teamDamageMap = new HashMap<>();
 
-    public BossManager(TeamManager teamManager, ScoreManager scoreManager, AnnouncementManager announcements) {
+    public BossManager(TeamManager teamManager, ScoreManager scoreManager, AnnouncementManager announcements,
+                       HighlightLog highlights, BaseProtectionManager baseProtection) {
         this.teamManager = teamManager;
         this.scoreManager = scoreManager;
         this.announcements = announcements;
+        this.highlights = highlights;
+        this.guard = new BossGuard(baseProtection);
     }
 
     /**
-     * 指定回のボスを召喚する（0始まり）。
+     * 指定回のボスを召喚する（0始まり）。前のボスが残っている場合は退場させる。
      */
     public void spawnBoss(MinecraftServer server, int bossIndex) {
         if (bossIndex < 0 || bossIndex >= BOSSES.length) return;
-        if (currentBoss != null && currentBoss.isAlive()) {
-            ChaosRaidRace.LOGGER.warn("既存のボスがまだ生存中です");
-            return;
+        if (isBossActive()) {
+            announcements.broadcast(server, "§7" + getCurrentBossName() + " は倒されないまま去っていった……");
+            highlights.record(40, getCurrentBossName() + "が誰にも倒されず去った");
+            killCurrentBoss();
         }
 
-        ServerLevel overworld = server.overworld();
         BossInfo info = BOSSES[bossIndex];
+        if (!placeBoss(server.overworld(), info, (float) info.health)) return;
         currentBossIndex = bossIndex;
         teamDamageMap.clear();
 
-        // ボスをスポーン
-        Mob boss = info.entityType.create(overworld, EntitySpawnReason.COMMAND);
-        if (boss == null) return;
-
-        boss.setPos(0, 80, 0);
-        boss.setCustomName(Component.literal("§4§l" + info.name));
-        boss.setCustomNameVisible(true);
-
-        // 属性を設定
-        var maxHealthAttr = boss.getAttribute(Attributes.MAX_HEALTH);
-        if (maxHealthAttr != null) {
-            maxHealthAttr.setBaseValue(info.health);
-        }
-        boss.setHealth((float) info.health);
-
-        var scaleAttr = boss.getAttribute(Attributes.SCALE);
-        if (scaleAttr != null) {
-            scaleAttr.setBaseValue(info.scale);
-        }
-
-        boss.setPersistenceRequired();
-        overworld.addFreshEntity(boss);
-        currentBoss = boss;
-
         // 演出
         announcements.showTitle(server, "§4§l【BOSS出現】", "§f" + info.name + " が現れた！");
-        ChaosRaidRace.LOGGER.info("中ボス#{} ({}) を召喚しました", bossIndex + 1, info.name);
+        ChaosRaidRace.LOGGER.info("中ボス#{} ({}) を召喚しました: {}", bossIndex + 1, info.name,
+                currentBoss.blockPosition().toShortString());
     }
 
     /**
-     * 毎ティック処理（ウォーデンの暗闇エフェクト等）。
+     * ボスを安全な場所に配置する。
+     */
+    private boolean placeBoss(ServerLevel level, BossInfo info, float health) {
+        Mob boss = info.entityType.create(level, EntitySpawnReason.COMMAND);
+        if (boss == null) return false;
+
+        BossArena.setLoaded(level, true);
+        setAttribute(boss, Attributes.SCALE, info.scale);
+        setAttribute(boss, Attributes.MAX_HEALTH, info.health);
+        setAttribute(boss, Attributes.ATTACK_DAMAGE, 12);
+        setAttribute(boss, Attributes.KNOCKBACK_RESISTANCE, 1.0);
+        setAttribute(boss, Attributes.FOLLOW_RANGE, 48);
+        boss.refreshDimensions();
+        boss.setHealth(health);
+        boss.setCustomName(Component.literal("§4§l" + info.name));
+        boss.setCustomNameVisible(true);
+        boss.setPersistenceRequired();
+        if (boss instanceof Warden) BossGuard.keepWarden(boss);
+
+        // 大きさを反映した後の体のサイズで、挟まらない場所を探す
+        Vec3 pos = BossArena.findSpawn(level, boss.getBbWidth(), boss.getBbHeight());
+        boss.setPos(pos);
+        level.addFreshEntity(boss);
+        currentBoss = boss;
+        lastHealth = health;
+        guard.start();
+        return true;
+    }
+
+    private static void setAttribute(Mob boss, Holder<Attribute> attribute, double value) {
+        var instance = boss.getAttribute(attribute);
+        if (instance != null) instance.setBaseValue(value);
+    }
+
+    /**
+     * 毎ティック処理（事故防止・ウォーデンの暗闇エフェクト等）。
      */
     public void tick(MinecraftServer server) {
-        if (currentBoss == null || !currentBoss.isAlive()) {
-            if (currentBoss != null && !currentBoss.isAlive()) {
-                onBossDefeated(server);
-                currentBoss = null;
+        if (currentBoss == null) return;
+        if (currentBoss.isDeadOrDying()) return; // 討伐処理は onBossKilled で行う
+        if (currentBoss.isRemoved()) {
+            // 討伐以外の理由で消えた場合は、同じ体力で復帰させる
+            ChaosRaidRace.LOGGER.warn("中ボスが討伐以外の理由で消えたため復帰させます");
+            if (!placeBoss(server.overworld(), BOSSES[currentBossIndex], Math.max(1.0f, lastHealth))) {
+                killCurrentBoss();
             }
             return;
         }
+        guard.tick(server.overworld(), currentBoss);
 
-        // ウォーデンの暗闘エフェクト（半径8m以内）
-        if (currentBossIndex == 2) { // Warden
-            int radius = 8;
+        // ウォーデンの暗闇エフェクト（半径8m以内）
+        if (currentBossIndex == 2) {
             for (ServerPlayer player : server.getPlayerList().getPlayers()) {
-                double dist = player.distanceToSqr(currentBoss);
-                if (dist <= radius * radius) {
-                    player.addEffect(new MobEffectInstance(
-                            MobEffects.DARKNESS, 60, 1, false, false));
+                boolean near = player.level() == currentBoss.level()
+                        && player.distanceToSqr(currentBoss) <= DARKNESS_RADIUS * DARKNESS_RADIUS;
+                if (near) {
+                    player.addEffect(new MobEffectInstance(MobEffects.DARKNESS, 60, 1, false, false));
                 } else {
                     player.removeEffect(MobEffects.DARKNESS);
                 }
@@ -127,52 +157,83 @@ public final class BossManager {
     }
 
     /**
-     * ボスへのダメージを記録する。
+     * 指定エンティティが現在の中ボスかどうか。
      */
-    public void recordDamage(ServerPlayer player, double damage) {
+    public boolean isCurrentBoss(Entity entity) {
+        return currentBoss != null && entity == currentBoss;
+    }
+
+    /**
+     * ボスが実際に失った体力を、攻撃したチームの貢献として記録する。
+     *
+     * @param attacker 攻撃者（プレイヤー以外の場合はnull）
+     */
+    public void recordDamage(ServerPlayer attacker) {
         if (currentBoss == null) return;
-        Optional<GameTeam> team = teamManager.getPlayerTeam(player.getUUID());
-        team.ifPresent(t -> teamDamageMap.merge(t.getId(), damage, Double::sum));
+        double dealt = lastHealth - Math.max(0, currentBoss.getHealth());
+        lastHealth = currentBoss.getHealth();
+        if (attacker == null || dealt <= 0) return;
+        teamManager.getPlayerTeam(attacker.getUUID())
+                .ifPresent(t -> teamDamageMap.merge(t.getId(), dealt, Double::sum));
     }
 
     /**
      * ボスが討伐された時の処理。
+     *
+     * @param killer 最後の一撃を入れたプレイヤー（いない場合はnull）
      */
-    private void onBossDefeated(MinecraftServer server) {
-        if (currentBossIndex < 0 || currentBossIndex >= BOSSES.length) return;
+    public void onBossKilled(MinecraftServer server, ServerPlayer killer) {
+        if (currentBoss == null || currentBossIndex < 0) return;
+        recordDamage(killer);
         BossInfo info = BOSSES[currentBossIndex];
 
-        // チーム別貢献度ランキング
-        List<Map.Entry<String, Double>> ranked = new ArrayList<>(teamDamageMap.entrySet());
-        ranked.sort(Map.Entry.<String, Double>comparingByValue().reversed());
+        List<GameTeam> ranked = teamDamageMap.entrySet().stream()
+                .sorted(Map.Entry.<String, Double>comparingByValue().reversed())
+                .flatMap(e -> teamManager.getTeam(e.getKey()).stream())
+                .toList();
+        GameTeam lastHit = killer == null ? null
+                : teamManager.getPlayerTeam(killer.getUUID()).orElse(null);
 
-        int[] contributionBonuses = {0, 150, 75}; // 1位はラストヒット報酬、2位、3位
-
-        for (int i = 0; i < ranked.size(); i++) {
-            String teamId = ranked.get(i).getKey();
-            Optional<GameTeam> teamOpt = teamManager.getTeam(teamId);
-            if (teamOpt.isEmpty()) continue;
-            GameTeam team = teamOpt.get();
-
-            if (i == 0) {
-                // ラストヒットチーム
-                scoreManager.addScoreRaw(team, info.totalPt, info.walletPt);
-                announcements.broadcast(server,
-                        "§6§l" + team.getDisplayName() + " がラストヒット！ 累計+" + info.totalPt + "pt / 消費+" + info.walletPt + "pt");
-            } else if (i < contributionBonuses.length) {
-                scoreManager.addScoreRaw(team, contributionBonuses[i], 0);
-                announcements.broadcast(server,
-                        "§7" + team.getDisplayName() + " 貢献" + (i + 1) + "位 累計+" + contributionBonuses[i] + "pt");
+        if (lastHit != null) {
+            scoreManager.addScoreRaw(lastHit, info.totalPt, info.walletPt);
+            String name = killer.getName().getString();
+            announcements.broadcast(server, "§6§l" + lastHit.getDisplayName() + " の " + name
+                    + " がラストヒット！ 累計+" + info.totalPt + "pt / 消費+" + info.walletPt + "pt");
+            if (!ranked.isEmpty() && ranked.getFirst() != lastHit) {
+                announcements.broadcast(server, "§d§l横取り成立！ §f最も削ったのは "
+                        + ranked.getFirst().getDisplayName() + " だった……");
+                highlights.record(95, name + "（" + lastHit.getDisplayName() + "）が"
+                        + ranked.getFirst().getDisplayName() + "から" + info.name + "を横取り");
+                highlights.count(killer, HighlightLog.Stat.BOSS_STEAL);
+            } else {
+                highlights.record(80, name + "（" + lastHit.getDisplayName() + "）が" + info.name + "を討伐");
             }
         }
 
+        // ラストヒット以外のチームへの貢献度報酬
+        int[] bonuses = {150, 75};
+        int place = 0;
+        for (GameTeam team : ranked) {
+            if (team == lastHit || place >= bonuses.length) continue;
+            scoreManager.addScoreRaw(team, bonuses[place], 0);
+            announcements.broadcast(server, "§7" + team.getDisplayName()
+                    + " 貢献報酬 累計+" + bonuses[place] + "pt");
+            place++;
+        }
+
         ChaosRaidRace.LOGGER.info("中ボス#{} を討伐しました", currentBossIndex + 1);
-
-        // 物理ドロップを散布
         spawnBossDrops(server, currentBossIndex);
+        clear();
+    }
 
-        teamDamageMap.clear();
+    private void clear() {
+        if (currentBoss != null && currentBoss.level() instanceof ServerLevel level) {
+            BossArena.setLoaded(level, false);
+            level.getServer().getPlayerList().getPlayers().forEach(p -> p.removeEffect(MobEffects.DARKNESS));
+        }
+        currentBoss = null;
         currentBossIndex = -1;
+        teamDamageMap.clear();
     }
 
     /**
@@ -236,11 +297,10 @@ public final class BossManager {
      * 現在のボスを即時消去する。
      */
     public void killCurrentBoss() {
-        if (currentBoss != null && currentBoss.isAlive()) {
-            currentBoss.discard();
-            currentBoss = null;
-            currentBossIndex = -1;
-            teamDamageMap.clear();
+        if (currentBoss != null) {
+            Mob boss = currentBoss;
+            clear();
+            boss.discard();
         }
     }
 

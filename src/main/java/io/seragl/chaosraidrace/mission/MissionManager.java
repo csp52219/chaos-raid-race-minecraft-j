@@ -7,6 +7,9 @@ import io.seragl.chaosraidrace.team.GameTeam;
 import io.seragl.chaosraidrace.team.TeamManager;
 import io.seragl.chaosraidrace.ui.AnnouncementManager;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.effect.MobEffects;
+import net.minecraft.world.entity.LivingEntity;
 
 import java.util.*;
 
@@ -43,6 +46,8 @@ public final class MissionManager {
     private final Map<String, Map<String, Integer>> teamProgress = new HashMap<>();
     // 達成済みミッション
     private final Set<String> completedMissions = new HashSet<>();
+    // 失敗が確定したミッション
+    private final Set<String> failedMissions = new HashSet<>();
 
     public MissionManager(TeamManager teamManager, ScoreManager scoreManager, AnnouncementManager announcements) {
         this.teamManager = teamManager;
@@ -54,9 +59,7 @@ public final class MissionManager {
      * ルールが変更された時にミッションを設定する。
      */
     public void onRuleChange(List<ChaosRule> newRules, MinecraftServer server) {
-        activeMissions.clear();
-        teamProgress.clear();
-        completedMissions.clear();
+        reset();
 
         for (ChaosRule rule : newRules) {
             MISSIONS.stream()
@@ -76,57 +79,112 @@ public final class MissionManager {
     }
 
     /**
-     * ミッションの進捗を加算する。
+     * プレイヤーのチームの進捗を加算する。該当ミッションが出ていなければ何もしない。
      */
-    public void addProgress(String teamId, String missionRuleId, int amount) {
-        Map<String, Integer> progress = teamProgress.get(teamId);
-        if (progress != null) {
-            progress.merge(missionRuleId, amount, Integer::sum);
-        }
+    public void addProgress(ServerPlayer player, String ruleId, int amount) {
+        teamManager.getPlayerTeam(player.getUUID()).ifPresent(team -> {
+            Map<String, Integer> progress = teamProgress.get(team.getId());
+            if (progress != null) progress.merge(ruleId, amount, Integer::sum);
+        });
     }
 
     /**
-     * ミッション達成チェック（毎ティック or イベント時に呼ぶ）。
+     * 「一度も〜しない」系ミッションを失敗にする。
+     */
+    public void markFailed(ServerPlayer player, String ruleId) {
+        teamManager.getPlayerTeam(player.getUUID())
+                .ifPresent(team -> failedMissions.add(team.getId() + ":" + ruleId));
+    }
+
+    /**
+     * Mob討伐をミッションの進捗に反映する。
+     *
+     * @param uncommonOrBetter 中堅以上のMobかどうか
+     */
+    public void onMobKill(ServerPlayer killer, LivingEntity mob, boolean uncommonOrBetter) {
+        addProgress(killer, "view_lock", 1);
+        addProgress(killer, "normal", 1);
+        if (!killer.level().canSeeSky(killer.blockPosition().above())) addProgress(killer, "arrow_rain", 1);
+        if (!killer.onGround()) addProgress(killer, "low_gravity", 1);
+        if (mob.hasEffect(MobEffects.GLOWING)) addProgress(killer, "glowing", 1);
+        if (uncommonOrBetter) addProgress(killer, "happy_mob", 1);
+    }
+
+    /**
+     * ルール終了時に判定するミッション（全員生存・最多討伐）を精算する。
+     */
+    public void onRuleEnd(MinecraftServer server) {
+        for (Mission mission : activeMissions) {
+            switch (mission.ruleId) {
+                case "stop_and_die", "pacifist" -> {
+                    for (GameTeam team : teamManager.getAllTeams()) {
+                        boolean online = team.getMembers().stream()
+                                .anyMatch(id -> server.getPlayerList().getPlayer(id) != null);
+                        if (online && !failedMissions.contains(team.getId() + ":" + mission.ruleId)) {
+                            complete(server, team, mission);
+                        }
+                    }
+                }
+                case "normal" -> {
+                    int best = teamProgress.values().stream()
+                            .mapToInt(p -> p.getOrDefault("normal", 0)).max().orElse(0);
+                    if (best == 0) continue;
+                    for (GameTeam team : teamManager.getAllTeams()) {
+                        if (progressOf(team, "normal") == best) complete(server, team, mission);
+                    }
+                }
+                default -> { }
+            }
+        }
+        reset();
+    }
+
+    /**
+     * ミッションを消去する。
+     */
+    public void reset() {
+        activeMissions.clear();
+        teamProgress.clear();
+        completedMissions.clear();
+        failedMissions.clear();
+    }
+
+    /**
+     * 回数系ミッションの達成チェック（毎ティック）。
      */
     public void checkCompletion(MinecraftServer server) {
         for (Mission mission : activeMissions) {
             for (GameTeam team : teamManager.getAllTeams()) {
-                String key = team.getId() + ":" + mission.ruleId;
-                if (completedMissions.contains(key)) continue;
-
-                Map<String, Integer> progress = teamProgress.get(team.getId());
-                if (progress == null) continue;
-
-                int current = progress.getOrDefault(mission.ruleId, 0);
-                int target = getMissionTarget(mission.ruleId);
-
-                if (current >= target) {
-                    completedMissions.add(key);
-                    team.addMissionFragment();
-                    scoreManager.addScoreRaw(team, mission.rewardTotal, mission.rewardWallet);
-                    announcements.broadcast(server,
-                            "§a[ミッション達成！] " + team.getDisplayName() + ": " + mission.description + " クリア！(欠片+1)");
-                    ChaosRaidRace.LOGGER.info("ミッション達成: {} - {}", team.getDisplayName(), mission.description);
+                if (progressOf(team, mission.ruleId) >= getMissionTarget(mission.ruleId)) {
+                    complete(server, team, mission);
                 }
             }
         }
     }
 
+    private int progressOf(GameTeam team, String ruleId) {
+        return teamProgress.getOrDefault(team.getId(), Map.of()).getOrDefault(ruleId, 0);
+    }
+
+    private void complete(MinecraftServer server, GameTeam team, Mission mission) {
+        if (!completedMissions.add(team.getId() + ":" + mission.ruleId)) return;
+        team.addMissionFragment();
+        scoreManager.addScoreRaw(team, mission.rewardTotal, mission.rewardWallet);
+        announcements.broadcast(server,
+                "§a[ミッション達成！] " + team.getDisplayName() + ": " + mission.description + " クリア！(欠片+1)");
+        ChaosRaidRace.LOGGER.info("ミッション達成: {} - {}", team.getDisplayName(), mission.description);
+    }
+
     /**
-     * ミッションの目標値を返す。
+     * 回数系ミッションの目標値を返す。終了時に判定するものは到達しない値にする。
      */
     private int getMissionTarget(String ruleId) {
         return switch (ruleId) {
-            case "stop_and_die" -> 1; // 全員生存（特殊チェック）
             case "view_lock" -> 10;
-            case "pacifist" -> 1; // 全員デスなし（特殊チェック）
-            case "arrow_rain" -> 5;
-            case "low_gravity" -> 3;
+            case "arrow_rain", "happy_mob" -> 5;
+            case "low_gravity", "alchemy" -> 3;
             case "chain_break" -> 200;
             case "glowing" -> 15;
-            case "alchemy" -> 3;
-            case "happy_mob" -> 5;
-            case "normal" -> 1; // 最多討伐（特殊チェック）
             default -> Integer.MAX_VALUE;
         };
     }
