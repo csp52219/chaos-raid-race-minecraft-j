@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "id": "chaos-raid-race-test",
+  "version": "1.0.0",
+  "name": "Chaos Raid Race Tests",
+  "environment": "*",
+  "entrypoints": {
+    "fabric-gametest": [
+      "io.seragl.chaosraidrace.test.ChaosRaidRaceGameTest"
+    ]
+  }
+}

@@ -1,6 +1,7 @@
 package io.seragl.chaosraidrace.ui;
 
 import io.seragl.chaosraidrace.chaos.ChaosRule;
+import io.seragl.chaosraidrace.config.GameConfig;
 import io.seragl.chaosraidrace.game.GamePhase;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
@@ -49,6 +50,7 @@ public final class BossBarManager {
     public void updateMainBar(GamePhase phase, String elapsedTime, String remainingTime, float progress) {
         mainBar.setName(Component.literal(
                 "§d" + phase.getDisplayName() + " §7| §f" + elapsedTime + " / " + remainingTime));
+        mainBar.setColor(BossEvent.BossBarColor.PURPLE);
         mainBar.setProgress(Math.max(0, Math.min(1, progress)));
     }
 
@@ -70,7 +72,7 @@ public final class BossBarManager {
         names.append(" §7| 残り: ").append(formatSeconds(secondsRemaining));
         ruleBar.setName(Component.literal(names.toString()));
 
-        float progress = secondsRemaining / (float) (5 * 60);
+        float progress = secondsRemaining / (float) (GameConfig.CHAOS_RULE_DURATION_MINUTES * 60);
         ruleBar.setProgress(Math.max(0, Math.min(1, progress)));
     }
 

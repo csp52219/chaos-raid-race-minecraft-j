@@ -1,7 +1,12 @@
 package io.seragl.chaosraidrace.mob;
 
 import io.seragl.chaosraidrace.ChaosRaidRace;
+import io.seragl.chaosraidrace.base.BaseProtectionManager;
 import io.seragl.chaosraidrace.config.GameConfig;
+import io.seragl.chaosraidrace.team.GameTeam;
+import io.seragl.chaosraidrace.team.TeamManager;
+import io.seragl.chaosraidrace.util.PlayerUtil;
+import io.seragl.chaosraidrace.util.SpawnLocator;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
@@ -10,6 +15,7 @@ import net.minecraft.world.entity.EntitySpawnReason;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.Mob;
 import net.minecraft.world.level.LightLayer;
+import net.minecraft.world.phys.Vec3;
 
 import java.util.*;
 
@@ -75,8 +81,16 @@ public final class MobSpawnManager {
 
     private boolean enabled = false;
     private int tickCounter = 0;
-    private int spawnedMobCount = 0;
+    /** 自動スポーンしたMobと、湧かせた対象のチームID */
+    private final Map<Mob, String> spawned = new HashMap<>();
+    private final TeamManager teamManager;
+    private final BaseProtectionManager baseProtection;
     private final Random random = new Random();
+
+    public MobSpawnManager(TeamManager teamManager, BaseProtectionManager baseProtection) {
+        this.teamManager = teamManager;
+        this.baseProtection = baseProtection;
+    }
 
     /**
      * 自動スポーンを有効化する。
@@ -105,31 +119,34 @@ public final class MobSpawnManager {
         // スポーン間隔チェック
         if (tickCounter % (GameConfig.MOB_SPAWN_INTERVAL_SECONDS * 20) != 0) return;
 
-        // Mob上限チェック
-        if (spawnedMobCount >= GameConfig.MAX_MOBS_TOTAL) return;
+        // 倒された・消えたMobを数から除く
+        spawned.keySet().removeIf(mob -> mob.isRemoved() || !mob.isAlive());
 
         ServerLevel overworld = server.overworld();
-        List<ServerPlayer> players = new ArrayList<>(server.getPlayerList().getPlayers());
-        players.removeIf(p -> p.isSpectator() || p.isCreative());
-
-        if (players.isEmpty()) return;
+        List<ServerPlayer> players = new ArrayList<>(overworld.players());
+        players.removeIf(p -> !PlayerUtil.isCompetitor(p));
+        Collections.shuffle(players, random);
 
         // プレイヤーごとに周囲にMobをスポーン
         for (ServerPlayer player : players) {
-            if (spawnedMobCount >= GameConfig.MAX_MOBS_TOTAL) break;
-
-            MobDef mobDef = selectMob();
-            BlockPos spawnPos = findSpawnPosition(overworld, player);
-            if (spawnPos == null) continue;
-
-            Mob mob = mobDef.type.create(overworld, EntitySpawnReason.COMMAND);
-            if (mob == null) continue;
-
-            mob.setPos(spawnPos.getX() + 0.5, spawnPos.getY(), spawnPos.getZ() + 0.5);
-            mob.setPersistenceRequired();
-            overworld.addFreshEntity(mob);
-            spawnedMobCount++;
+            if (spawned.size() >= GameConfig.MAX_MOBS_TOTAL) break;
+            String teamId = teamManager.getPlayerTeam(player.getUUID()).map(GameTeam::getId).orElse("");
+            long teamCount = spawned.values().stream().filter(teamId::equals).count();
+            if (teamCount >= GameConfig.MAX_MOBS_PER_TEAM) continue;
+            spawnNear(overworld, player, teamId);
         }
+    }
+
+    private void spawnNear(ServerLevel level, ServerPlayer player, String teamId) {
+        Mob mob = selectMob().type.create(level, EntitySpawnReason.EVENT);
+        if (mob == null) return;
+        BlockPos pos = findSpawnPosition(level, player, mob);
+        if (pos == null) return;
+        mob.setPos(Vec3.atBottomCenterOf(pos));
+        // 弓などの初期装備を持たせる
+        mob.finalizeSpawn(level, level.getCurrentDifficultyAt(pos), EntitySpawnReason.EVENT, null);
+        level.addFreshEntity(mob);
+        spawned.put(mob, teamId);
     }
 
     /**
@@ -149,23 +166,23 @@ public final class MobSpawnManager {
     }
 
     /**
-     * スポーン位置を探す。
+     * 木の上や壁の中を避けてスポーン位置を探す。見つからなければnull。
      */
-    private BlockPos findSpawnPosition(ServerLevel level, ServerPlayer player) {
+    private BlockPos findSpawnPosition(ServerLevel level, ServerPlayer player, Mob mob) {
         for (int attempt = 0; attempt < 10; attempt++) {
-            int dx = GameConfig.SPAWN_RADIUS_MIN + random.nextInt(GameConfig.SPAWN_RADIUS_MAX - GameConfig.SPAWN_RADIUS_MIN);
-            int dz = GameConfig.SPAWN_RADIUS_MIN + random.nextInt(GameConfig.SPAWN_RADIUS_MAX - GameConfig.SPAWN_RADIUS_MIN);
-            if (random.nextBoolean()) dx = -dx;
-            if (random.nextBoolean()) dz = -dz;
+            double angle = random.nextDouble() * Math.PI * 2;
+            double distance = GameConfig.SPAWN_RADIUS_MIN
+                    + random.nextDouble() * (GameConfig.SPAWN_RADIUS_MAX - GameConfig.SPAWN_RADIUS_MIN);
+            int x = (int) Math.floor(player.getX() + Math.cos(angle) * distance);
+            int z = (int) Math.floor(player.getZ() + Math.sin(angle) * distance);
+            if (!level.getWorldBorder().isWithinBounds(new BlockPos(x, 0, z))) continue;
 
-            int x = (int) player.getX() + dx;
-            int z = (int) player.getZ() + dz;
-            int y = level.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING, x, z);
-
-            BlockPos pos = new BlockPos(x, y, z);
-
-            // 光レベルチェック
-            if (level.getBrightness(LightLayer.BLOCK, pos) <= GameConfig.SPAWN_MIN_LIGHT_LEVEL) {
+            OptionalInt y = SpawnLocator.surfaceY(level, x, z);
+            if (y.isEmpty()) continue;
+            BlockPos pos = new BlockPos(x, y.getAsInt(), z);
+            if (level.getBrightness(LightLayer.BLOCK, pos) <= GameConfig.SPAWN_MIN_LIGHT_LEVEL
+                    && !baseProtection.isInsideAnyBase(pos)
+                    && SpawnLocator.isFree(level, Vec3.atBottomCenterOf(pos), mob.getBbWidth(), mob.getBbHeight())) {
                 return pos;
             }
         }
@@ -194,9 +211,19 @@ public final class MobSpawnManager {
     }
 
     /**
-     * スポーン数をリセットする。
+     * 自動スポーンしたMobをすべて消す。
      */
-    public void resetCount() { spawnedMobCount = 0; }
+    public void discardAll() {
+        List.copyOf(spawned.keySet()).forEach(Mob::discard);
+        spawned.clear();
+    }
+
+    /**
+     * 自動スポーンしたMobのうち生存中のものを返す。
+     */
+    public List<Mob> getAliveMobs() {
+        return spawned.keySet().stream().filter(mob -> !mob.isRemoved() && mob.isAlive()).toList();
+    }
 
     /**
      * 自動スポーンが有効かどうか。

@@ -121,6 +121,30 @@ public final class GameTeam {
     public int getMissionFragments() { return missionFragments; }
     public void addMissionFragment() { missionFragments++; }
 
+    /**
+     * 欠片を消費する。
+     *
+     * @param amount 必要数
+     * @return 足りていて消費できた場合true
+     */
+    public boolean spendMissionFragments(int amount) {
+        if (missionFragments < amount) return false;
+        missionFragments -= amount;
+        return true;
+    }
+
+    /**
+     * 金庫から指定割合を奪われる。
+     *
+     * @param rate 奪われる割合（0.0〜1.0）
+     * @return 奪われたポイント
+     */
+    public int loseFromVault(double rate) {
+        int stolen = (int) (vaultScore * rate);
+        vaultScore -= stolen;
+        return stolen;
+    }
+
     // === 最下位救済 ===
 
     public boolean isUnderdogActive() { return underdogActive; }

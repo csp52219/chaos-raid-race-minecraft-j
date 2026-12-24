@@ -3,7 +3,11 @@ package io.seragl.chaosraidrace.command;
 import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.arguments.IntegerArgumentType;
 import com.mojang.brigadier.arguments.StringArgumentType;
+import io.seragl.chaosraidrace.boss.BossArena;
 import io.seragl.chaosraidrace.chaos.ChaosRule;
+import io.seragl.chaosraidrace.config.CompetitiveConfig;
+import io.seragl.chaosraidrace.config.GameConfig;
+import io.seragl.chaosraidrace.config.TimeTable;
 import io.seragl.chaosraidrace.game.GameManager;
 import io.seragl.chaosraidrace.game.GamePhase;
 import io.seragl.chaosraidrace.mob.MobSpawnManager;
@@ -22,7 +26,24 @@ import java.util.List;
  */
 public final class CrrCommand {
 
+    /** GMが作るボスアリーナの半径 */
+    private static final int ARENA_RADIUS = 16;
+
     private CrrCommand() {}
+
+    /**
+     * 時刻表を切り替える。
+     */
+    private static int applyPreset(CommandSourceStack source, GameManager gm, TimeTable table, String name) {
+        if (gm.getTimer().isRunning()) {
+            source.sendFailure(Component.literal("§c進行中は変更できません。先に /crr reset を実行してください"));
+            return 0;
+        }
+        table.apply();
+        source.sendSuccess(() -> Component.literal("§a時刻表を切り替えました: " + name
+                + "（" + GameConfig.TOTAL_MINUTES + "分）"), true);
+        return 1;
+    }
 
     /**
      * /crr コマンドを登録する。
@@ -34,7 +55,10 @@ public final class CrrCommand {
                 // /crr start
                 .then(Commands.literal("start")
                         .executes(ctx -> {
-                            gm.startGame(ctx.getSource().getServer());
+                            if (!gm.startGame(ctx.getSource().getServer())) {
+                                ctx.getSource().sendFailure(Component.literal("§c既に進行中です。先に /crr reset を実行してください"));
+                                return 0;
+                            }
                             ctx.getSource().sendSuccess(() -> Component.literal("§aゲームを開始しました"), true);
                             return 1;
                         }))
@@ -184,6 +208,23 @@ public final class CrrCommand {
                                     return 1;
                                 })))
 
+                // /crr arena build
+                .then(Commands.literal("arena")
+                        .then(Commands.literal("build")
+                                .executes(ctx -> {
+                                    var pos = BossArena.build(ctx.getSource().getServer().overworld(), ARENA_RADIUS);
+                                    ctx.getSource().sendSuccess(() -> Component.literal("§aボスアリーナを作りました: "
+                                            + net.minecraft.core.BlockPos.containing(pos).toShortString()), true);
+                                    return 1;
+                                })))
+
+                // /crr preset <short|full>
+                .then(Commands.literal("preset")
+                        .then(Commands.literal("short").executes(ctx -> applyPreset(ctx.getSource(), gm,
+                                TimeTable.SHORT, "30分のリハーサル用")))
+                        .then(Commands.literal("full").executes(ctx -> applyPreset(ctx.getSource(), gm,
+                                TimeTable.configured(), "設定ファイルどおり"))))
+
                 // /crr dragon spawn
                 .then(Commands.literal("dragon")
                         .then(Commands.literal("spawn")
@@ -243,7 +284,7 @@ public final class CrrCommand {
         StringBuilder sb = new StringBuilder();
         sb.append("§6=== カオス・レイド・レース ステータス ===\n");
         sb.append("§7経過時間   : §f").append(gm.getTimer().formatTime())
-                .append(" / ").append(String.format("%02d:00", 120)).append("\n");
+                .append(" / ").append(String.format("%02d:00", GameConfig.TOTAL_MINUTES)).append("\n");
         sb.append("§7現フェーズ : §f").append(phase.getDisplayName()).append("\n");
 
         // カオスルール
@@ -299,10 +340,10 @@ public final class CrrCommand {
     private static int forcePhase(CommandSourceStack source, GameManager gm, String phaseName) {
         int targetMinute = switch (phaseName.toLowerCase()) {
             case "prep", "preparation" -> 0;
-            case "early" -> 5;
-            case "middle" -> 40;
-            case "late" -> 80;
-            case "final" -> 110;
+            case "early" -> GameConfig.PREP_MINUTES;
+            case "middle" -> GameConfig.DUAL_RULE_START_MINUTES;
+            case "late" -> CompetitiveConfig.latePhaseMinute;
+            case "final" -> GameConfig.FINAL_PHASE_START_MINUTES;
             default -> -1;
         };
 
@@ -311,7 +352,13 @@ public final class CrrCommand {
             return 0;
         }
 
+        if (!gm.isPlaying() || gm.getFinalPhaseManager().isActive()) {
+            source.sendFailure(Component.literal("§cゲーム進行中（最終フェーズより前）にだけ移行できます"));
+            return 0;
+        }
+
         gm.getTimer().setElapsedTicks(targetMinute * 60 * 20);
+        gm.onTimeJump();
         source.sendSuccess(() -> Component.literal("§eフェーズを " + phaseName + " に移行しました"), true);
         return 1;
     }

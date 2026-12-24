@@ -2,12 +2,18 @@ package io.seragl.chaosraidrace.chaos.rules;
 
 import io.seragl.chaosraidrace.chaos.ChaosRule;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockState;
 
-import java.util.*;
+import java.util.ArrayDeque;
+import java.util.HashSet;
+import java.util.Queue;
+import java.util.Set;
+import java.util.function.Predicate;
 
 /**
  * 「お豆腐建築ハンター」ルール。
@@ -47,40 +53,38 @@ public final class ChainBreakRule implements ChaosRule {
     public boolean isActive() { return active; }
 
     /**
-     * 連鎖破壊を実行する。
+     * 連鎖破壊を実行する。起点のブロックは既に壊れているため、隣接ブロックから探索する。
      *
-     * @param level 対象ワールド
-     * @param pos   起点座標
-     * @param block 対象ブロック種
+     * @param level     対象ワールド
+     * @param pos       起点座標
+     * @param block     対象ブロック種
+     * @param player    破壊したプレイヤー。適正ツールでない場合はドロップしない
+     * @param breakable 壊してよい座標かどうか（拠点保護用）
+     * @return 連鎖で壊したブロック数
      */
-    public void performChainBreak(ServerLevel level, BlockPos pos, Block block) {
-        if (!active) return;
+    public int performChainBreak(ServerLevel level, BlockPos pos, Block block,
+                                 ServerPlayer player, Predicate<BlockPos> breakable) {
+        if (!active) return 0;
 
-        Queue<BlockPos> queue = new LinkedList<>();
+        Queue<BlockPos> queue = new ArrayDeque<>();
         Set<BlockPos> visited = new HashSet<>();
         queue.add(pos);
         visited.add(pos);
         int count = 0;
 
-        while (!queue.isEmpty() && count < MAX_CHAIN) {
+        while (!queue.isEmpty()) {
             BlockPos current = queue.poll();
-            BlockState state = level.getBlockState(current);
-            if (state.getBlock() == block) {
-                level.destroyBlock(current, true);
+            for (Direction direction : Direction.values()) {
+                BlockPos next = current.relative(direction);
+                if (count >= MAX_CHAIN) return count;
+                if (!visited.add(next)) continue;
+                BlockState state = level.getBlockState(next);
+                if (state.getBlock() != block || !breakable.test(next)) continue;
+                level.destroyBlock(next, player.hasCorrectToolForDrops(state), player);
+                queue.add(next);
                 count++;
-
-                // 6方向の隣接ブロックを探索
-                for (BlockPos neighbor : List.of(
-                        current.above(), current.below(),
-                        current.north(), current.south(),
-                        current.east(), current.west())) {
-                    if (!visited.contains(neighbor)
-                            && level.getBlockState(neighbor).getBlock() == block) {
-                        visited.add(neighbor);
-                        queue.add(neighbor);
-                    }
-                }
             }
         }
+        return count;
     }
 }

@@ -3,41 +3,50 @@ package io.seragl.chaosraidrace.game;
 import io.seragl.chaosraidrace.ChaosRaidRace;
 import io.seragl.chaosraidrace.base.BaseProtectionManager;
 import io.seragl.chaosraidrace.boss.BossManager;
+import io.seragl.chaosraidrace.chaos.ChaosRule;
 import io.seragl.chaosraidrace.chaos.ChaosRuleManager;
+import io.seragl.chaosraidrace.chaos.RuleDraft;
+import io.seragl.chaosraidrace.chaos.rules.HappyMobRule;
+import io.seragl.chaosraidrace.config.CompetitiveConfig;
 import io.seragl.chaosraidrace.config.GameConfig;
 import io.seragl.chaosraidrace.disconnect.DisconnectManager;
 import io.seragl.chaosraidrace.environment.EnvironmentManager;
+import io.seragl.chaosraidrace.highlight.HighlightLog;
 import io.seragl.chaosraidrace.mission.MissionManager;
 import io.seragl.chaosraidrace.mob.MobSpawnManager;
 import io.seragl.chaosraidrace.phase.FinalPhaseManager;
+import io.seragl.chaosraidrace.pvp.DogTagManager;
+import io.seragl.chaosraidrace.pvp.PvpManager;
+import io.seragl.chaosraidrace.raid.VaultRaidManager;
 import io.seragl.chaosraidrace.score.ScoreManager;
 import io.seragl.chaosraidrace.shop.ShopManager;
+import io.seragl.chaosraidrace.supply.SupplyDropManager;
 import io.seragl.chaosraidrace.team.GameTeam;
 import io.seragl.chaosraidrace.team.TeamManager;
 import io.seragl.chaosraidrace.ui.AnnouncementManager;
 import io.seragl.chaosraidrace.ui.BossBarManager;
 import io.seragl.chaosraidrace.ui.ScoreboardDisplay;
-import net.minecraft.core.BlockPos;
-import net.minecraft.network.chat.Component;
+import io.seragl.chaosraidrace.ui.VanillaTeamSync;
+import io.seragl.chaosraidrace.util.PlayerUtil;
+import net.minecraft.core.Holder;
 import net.minecraft.network.protocol.game.ClientboundSoundPacket;
 import net.minecraft.server.MinecraftServer;
-import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.sounds.SoundEvents;
 import net.minecraft.sounds.SoundSource;
 import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.effect.MobEffects;
-import net.minecraft.world.entity.projectile.FireworkRocketEntity;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
-import net.minecraft.world.item.component.FireworkExplosion;
-import net.minecraft.world.item.component.Fireworks;
-import net.minecraft.core.Holder;
-import net.minecraft.core.component.DataComponents;
+import net.minecraft.world.level.Level;
 
 import java.text.NumberFormat;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
-import java.util.Optional;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
 
 /**
  * ゲーム全体の進行を管理する中央マネージャー。
@@ -45,30 +54,65 @@ import java.util.Optional;
  */
 public final class GameManager {
 
-    // サブシステム
+    // サブシステム（依存される側から順に生成する）
     private final GameTimer timer = new GameTimer();
     private final TeamManager teamManager = new TeamManager();
     private final ScoreManager scoreManager = new ScoreManager(teamManager);
+    private final HighlightLog highlights = new HighlightLog(timer);
     private final AnnouncementManager announcements = new AnnouncementManager();
     private final BossBarManager bossBarManager = new BossBarManager();
     private final ScoreboardDisplay scoreboardDisplay = new ScoreboardDisplay(teamManager);
-    private final ChaosRuleManager chaosRuleManager = new ChaosRuleManager(timer);
-    private final BossManager bossManager = new BossManager(teamManager, scoreManager, announcements);
+    private final VanillaTeamSync teamSync = new VanillaTeamSync(teamManager);
+    private final BaseProtectionManager baseProtection = new BaseProtectionManager(teamManager);
+    private final MissionManager missionManager = new MissionManager(teamManager, scoreManager, announcements);
+    private final RuleDraft ruleDraft = new RuleDraft(teamManager, announcements, highlights);
+    private final ChaosRuleManager chaosRuleManager = new ChaosRuleManager(timer, ruleDraft, baseProtection,
+            player -> missionManager.markFailed(player, "stop_and_die"), new RuleHooks());
+    private final BossManager bossManager =
+            new BossManager(teamManager, scoreManager, announcements, highlights, baseProtection);
     private final ShopManager shopManager = new ShopManager(teamManager);
     private final EnvironmentManager environmentManager = new EnvironmentManager();
-    private final BaseProtectionManager baseProtection = new BaseProtectionManager(teamManager);
-    private final MobSpawnManager mobSpawnManager = new MobSpawnManager();
-    private final MissionManager missionManager = new MissionManager(teamManager, scoreManager, announcements);
+    private final MobSpawnManager mobSpawnManager = new MobSpawnManager(teamManager, baseProtection);
     private final FinalPhaseManager finalPhaseManager = new FinalPhaseManager(teamManager, scoreManager, announcements);
     private final DisconnectManager disconnectManager = new DisconnectManager();
+    private final DogTagManager dogTagManager =
+            new DogTagManager(teamManager, scoreManager, baseProtection, announcements, highlights);
+    private final PvpManager pvpManager =
+            new PvpManager(timer, teamManager, scoreManager, announcements, highlights, dogTagManager);
+    private final SupplyDropManager supplyDropManager =
+            new SupplyDropManager(timer, teamManager, scoreManager, announcements, highlights, baseProtection);
+    private final VaultRaidManager vaultRaidManager =
+            new VaultRaidManager(timer, teamManager, scoreManager, announcements, highlights);
+    private final EndCeremony ceremony =
+            new EndCeremony(teamManager, announcements, scoreboardDisplay, highlights);
+
+    /** リスポーン後にどこでも買い物できる時間（tick） */
+    private static final int SHOP_GRACE_TICKS = 10 * 20;
+    private final Map<UUID, Integer> respawnTicks = new HashMap<>();
+    /** リスポーン後の移動を待っているプレイヤー */
+    private final Set<UUID> pendingRespawns = new HashSet<>();
 
     private GamePhase lastPhase = GamePhase.WAITING;
 
     /** Warden前兆演出用の遅延スポーンカウンター（-1=無効） */
     private int wardenSpawnDelay = -1;
 
-    /** ゲーム終了セレモニー用カウンター（-1=無効） */
-    private int endCeremonyTick = -1;
+    /**
+     * カオスルールの切り替わりをミッションと最下位救済に伝える。
+     */
+    private final class RuleHooks implements ChaosRuleManager.Listener {
+        @Override
+        public void onActivated(MinecraftServer server, List<ChaosRule> rules) {
+            // 半額券は次のルール切り替えまで
+            teamManager.getAllTeams().forEach(GameTeam::deactivateUnderdog);
+            missionManager.onRuleChange(rules, server);
+        }
+
+        @Override
+        public void onNaturalEnd(MinecraftServer server, List<ChaosRule> rules) {
+            missionManager.onRuleEnd(server);
+        }
+    }
 
     // === アクセサ ===
     public GameTimer getTimer() { return timer; }
@@ -86,68 +130,121 @@ public final class GameManager {
     public MissionManager getMissionManager() { return missionManager; }
     public FinalPhaseManager getFinalPhaseManager() { return finalPhaseManager; }
     public DisconnectManager getDisconnectManager() { return disconnectManager; }
+    public HighlightLog getHighlights() { return highlights; }
+    public RuleDraft getRuleDraft() { return ruleDraft; }
+    public PvpManager getPvpManager() { return pvpManager; }
+    public SupplyDropManager getSupplyDropManager() { return supplyDropManager; }
+    public VaultRaidManager getVaultRaidManager() { return vaultRaidManager; }
 
     /**
-     * ゲームを開始する。
+     * 競技が進行中（結果発表中は含まない）かどうか。
      */
-    public void startGame(MinecraftServer server) {
+    public boolean isPlaying() {
+        return timer.isRunning() && !ceremony.isRunning();
+    }
+
+    /**
+     * リスポーンしたプレイヤーの移動を予約する。
+     * リスポーン処理の最中は接続が古いプレイヤーを指しており、すぐテレポートしても効かないため、
+     * 次のtickで実行する。
+     */
+    public void queueRespawn(ServerPlayer player) {
+        if (timer.isRunning()) pendingRespawns.add(player.getUUID());
+    }
+
+    /**
+     * 予約されたリスポーン後の処理を行う。
+     */
+    private void processRespawns(MinecraftServer server) {
+        if (pendingRespawns.isEmpty()) return;
+        for (UUID id : List.copyOf(pendingRespawns)) {
+            ServerPlayer player = server.getPlayerList().getPlayer(id);
+            if (player == null || !player.isAlive()) continue;
+            respawnTicks.put(id, timer.getElapsedTicks());
+            if (finalPhaseManager.isActive()) {
+                finalPhaseManager.onRespawn(player);
+            } else if (player.getRespawnConfig() == null) {
+                // ベッド未設定なら自拠点に戻す
+                teamManager.getPlayerTeam(id)
+                        .flatMap(team -> baseProtection.getTeamSpawnPoint(team.getId()))
+                        .ifPresent(pos -> PlayerUtil.teleportSafely(player, server.overworld(), pos));
+            }
+        }
+        pendingRespawns.clear();
+        environmentManager.applyNightVision(server);
+    }
+
+    /**
+     * ショップを使える場所・状況かどうか。
+     * 自拠点内、エンドの自チームのスタート地点付近、リスポーン直後に使える。
+     */
+    public boolean canUseShop(ServerPlayer player) {
+        if (player.level().dimension() == Level.OVERWORLD && baseProtection.isPlayerInOwnBase(player)) return true;
+        if (finalPhaseManager.isNearStartPoint(player)) return true;
+        Integer respawned = respawnTicks.get(player.getUUID());
+        return respawned != null && timer.getElapsedTicks() - respawned <= SHOP_GRACE_TICKS;
+    }
+
+    /**
+     * ゲームを開始する。チーム編成は維持し、未所属の参加者だけ自動で振り分ける。
+     *
+     * @return 既に進行中で開始できなかった場合false
+     */
+    public boolean startGame(MinecraftServer server) {
+        if (timer.isRunning()) return false;
         ChaosRaidRace.LOGGER.info("=== カオス・レイド・レース ゲーム開始 ===");
 
-        // チーム初期化
-        teamManager.initialize();
-
-        // 環境設定
+        resetGame(server);
+        teamManager.autoAssign(server);
+        teamSync.sync(server);
         environmentManager.setupGameEnvironment(server);
-
-        // スコアボード初期化
+        scoreboardDisplay.setGlitchMode(false);
         scoreboardDisplay.initialize(server);
 
-        // BossBar設定
         for (ServerPlayer player : server.getPlayerList().getPlayers()) {
             bossBarManager.addPlayer(player);
+            if (player.isSpectator()) continue;
+            player.getInventory().clearContent();
+            distributeInitialItems(player);
+            teamManager.getPlayerTeam(player.getUUID())
+                    .map(t -> GameConfig.TEAM_BASE_CENTERS.get(t.getId()))
+                    .ifPresent(base -> PlayerUtil.teleportSafely(player, server.overworld(), base));
         }
         bossBarManager.show();
 
-        // プレイヤー初期設定
-        for (ServerPlayer player : server.getPlayerList().getPlayers()) {
-            // インベントリクリア
-            player.getInventory().clearContent();
-
-            // 初期アイテム配布
-            distributeInitialItems(player);
-
-            // チーム拠点にTP
-            Optional<GameTeam> team = teamManager.getPlayerTeam(player.getUUID());
-            team.ifPresent(t -> {
-                BlockPos spawn = GameConfig.TEAM_BASE_CENTERS.getOrDefault(t.getId(), BlockPos.ZERO);
-                player.teleportTo(spawn.getX() + 0.5, spawn.getY(), spawn.getZ() + 0.5);
-            });
-        }
-
-        // Mobスポーン有効化
         mobSpawnManager.enable();
-
-        // カオスルール開始準備
         chaosRuleManager.start();
-
-        // タイマー開始
         timer.start();
         lastPhase = GamePhase.PREPARATION;
-
-        // 演出
         announcements.showGameStart(server);
+        return true;
     }
 
     /**
      * 毎ティックの処理。
      */
     public void tick(MinecraftServer server) {
-        if (!timer.isRunning() || timer.isPaused()) return;
+        if (!timer.isRunning()) return;
+        processRespawns(server);
+        if (timer.isPaused()) return;
+
+        if (ceremony.isRunning()) {
+            if (ceremony.tick(server)) {
+                timer.reset();
+                ChaosRaidRace.LOGGER.info("ゲーム終了セレモニーが完了しました");
+            } else if (timer.isSecondBoundary()) {
+                scoreboardDisplay.update(server, timer.formatTime());
+            }
+            timer.tick();
+            return;
+        }
 
         timer.tick();
         GamePhase currentPhase = timer.getCurrentPhase();
-
-        // フェーズ遷移チェック
+        if (currentPhase == GamePhase.ENDED) {
+            endGame(server);
+            return;
+        }
         if (currentPhase != lastPhase) {
             onPhaseChange(server, lastPhase, currentPhase);
             lastPhase = currentPhase;
@@ -156,59 +253,67 @@ public final class GameManager {
         // 各サブシステムのtick
         environmentManager.tick(server);
         chaosRuleManager.tick(server);
+        scoreManager.setHappyMobActive(chaosRuleManager.getActive(HappyMobRule.class).isPresent());
         bossManager.tick(server);
         mobSpawnManager.tick(server);
         missionManager.checkCompletion(server);
         finalPhaseManager.tick(server);
 
-        // UI更新（毎秒）
         if (timer.isSecondBoundary()) {
-            updateUI(server);
+            tickSecond(server, currentPhase);
         }
+        tickSchedule(server);
+    }
 
-        // 中ボス出現チェック
+    /**
+     * 毎秒の処理。
+     */
+    private void tickSecond(MinecraftServer server, GamePhase phase) {
+        pvpManager.tick(server);
+        if (phase != GamePhase.FINAL) {
+            dogTagManager.tick(server);
+            supplyDropManager.tick(server);
+            vaultRaidManager.tick(server);
+        }
+        if (timer.getElapsedSeconds() % 5 == 0) teamSync.sync(server);
+        updateUI(server);
+    }
+
+    /**
+     * 決まった時刻に起きるイベントの処理。
+     */
+    private void tickSchedule(MinecraftServer server) {
         checkBossSpawn(server);
-
-        // Warden前兆演出
         checkWardenPreSpawn(server);
-
-        // Warden遅延スポーン処理
-        if (wardenSpawnDelay > 0) {
-            wardenSpawnDelay--;
-            if (wardenSpawnDelay == 0) {
-                bossManager.spawnBoss(server, 2);
-                wardenSpawnDelay = -1;
-            }
+        if (wardenSpawnDelay > 0 && --wardenSpawnDelay == 0) {
+            bossManager.spawnBoss(server, 2);
+            wardenSpawnDelay = -1;
         }
 
-        // ゲーム終了セレモニー処理
-        if (endCeremonyTick >= 0) {
-            tickEndCeremony(server);
-        }
-
-        // 中間スコア発表（60分）
-        if (timer.justReachedMinute(60)) {
+        if (timer.justReachedMinute(CompetitiveConfig.midReportMinute)) {
             showMidScoreReport(server);
         }
-
-        // 終盤Pt1.5倍（100分）
-        if (timer.justReachedMinute(100)) {
+        if (timer.justReachedMinute(CompetitiveConfig.lateMultiplierMinute)) {
             scoreManager.setLateGameMultiplier(true);
-            announcements.broadcast(server, "§6§l全討伐Pt 1.5倍！ラストスパート！");
+            announcements.broadcast(server, "§6§l全討伐Pt " + GameConfig.LOOT_MULTIPLIER_LATE_GAME
+                    + "倍！ラストスパート！");
         }
-
-        // 最終フェーズ警告
-        if (timer.justReachedMinute(108)) {
-            announcements.broadcast(server, "§c§l【最終フェーズまで 2:00】装備を整えろ！");
+        int finalStart = GameConfig.FINAL_PHASE_START_MINUTES * 60;
+        if (timer.justReachedSecond(finalStart - 120)) {
+            announcements.broadcast(server, "§c§l【最終フェーズまで 2:00】装備を整えろ！ ドッグタグは今のうちに拠点へ！");
         }
-        if (timer.justReachedSecond(109 * 60 + 30)) {
+        if (timer.justReachedSecond(finalStart - 30)) {
             announcements.broadcast(server, "§4§l【警告】30秒後、エンドへ強制転送されます！");
         }
+    }
 
-        // ゲーム終了
-        if (currentPhase == GamePhase.ENDED) {
-            endGame(server);
-        }
+    /**
+     * GMがフェーズを強制移行した後に呼ぶ。
+     */
+    public void onTimeJump() {
+        chaosRuleManager.resync();
+        vaultRaidManager.reset();
+        scoreManager.setLateGameMultiplier(timer.getElapsedMinutes() >= CompetitiveConfig.lateMultiplierMinute);
     }
 
     /**
@@ -230,11 +335,18 @@ public final class GameManager {
                 announcements.broadcast(server, "§c§l終盤戦！最終フェーズに向けて備えろ！");
             }
             case FINAL -> {
-                // カオスルール停止
-                chaosRuleManager.stopAll(server);
+                // オーバーワールドの要素を片付ける
+                environmentManager.setPvpEnabled(server, true);
+                chaosRuleManager.stopAll(server, true);
+                bossManager.killCurrentBoss();
+                wardenSpawnDelay = -1;
+                mobSpawnManager.disable();
+                mobSpawnManager.discardAll();
+                vaultRaidManager.reset();
+                supplyDropManager.reset(server);
+                dogTagManager.expireAll(server);
                 // 最終フェーズ開始
                 finalPhaseManager.start(server);
-                finalPhaseManager.spawnDragon(server);
                 // スコアバグ演出ON
                 scoreboardDisplay.setGlitchMode(true);
             }
@@ -246,126 +358,31 @@ public final class GameManager {
     }
 
     /**
-     * ゲームを終了する。
+     * ゲームを終了し、結果発表を始める。
      */
     public void endGame(MinecraftServer server) {
-        if (!timer.isRunning()) return;
-
+        if (!isPlaying()) return;
         ChaosRaidRace.LOGGER.info("=== カオス・レイド・レース ゲーム終了 ===");
-
-        // 全システム停止
-        chaosRuleManager.stopAll(server);
-        mobSpawnManager.disable();
+        stopSubsystems(server, true);
         environmentManager.setPvpEnabled(server, false);
-        finalPhaseManager.disableKeepInventory(server);
-
-        // プレイヤーを移動不可にする
-        for (ServerPlayer player : server.getPlayerList().getPlayers()) {
-            player.addEffect(new MobEffectInstance(
-                    MobEffects.SLOWNESS, 600, 255, false, false));
-            player.addEffect(new MobEffectInstance(
-                    MobEffects.MINING_FATIGUE, 600, 255, false, false));
-            player.addEffect(new MobEffectInstance(
-                    MobEffects.JUMP_BOOST, 600, 128, false, false));
-        }
-
-        // サウンド再生
-        for (ServerPlayer player : server.getPlayerList().getPlayers()) {
-            player.connection.send(new ClientboundSoundPacket(
-                    Holder.direct(SoundEvents.UI_TOAST_CHALLENGE_COMPLETE), SoundSource.MASTER,
-                    player.getX(), player.getY(), player.getZ(),
-                    1.0f, 1.0f, 0L));
-        }
-
-        // Title表示
-        List<GameTeam> ranked = teamManager.getTeamsRanked();
-        if (!ranked.isEmpty()) {
-            GameTeam winner = ranked.getFirst();
-            announcements.showGameEnd(server, winner.getDisplayName());
-        }
-
-        // セレモニーカウンター開始（バグ演出解除→スコア復元→花火→最終結果表示）
-        endCeremonyTick = 0;
-        // バグ演出は3秒後に解除
-        scoreboardDisplay.setGlitchMode(true);
+        lastPhase = GamePhase.ENDED;
+        ceremony.start(server);
     }
 
     /**
-     * ゲーム終了セレモニーのtick処理。
+     * 進行中の要素をすべて止める。
      */
-    private void tickEndCeremony(MinecraftServer server) {
-        endCeremonyTick++;
-
-        // 3秒後（60tick）: バグ演出解除 → スコア復元
-        if (endCeremonyTick == 60) {
-            scoreboardDisplay.setGlitchMode(false);
-            scoreboardDisplay.update(server, timer.formatTime());
-        }
-
-        // 3〜13秒間（60〜260tick）: 花火を20tickごとにスポーン
-        if (endCeremonyTick >= 60 && endCeremonyTick <= 260 && endCeremonyTick % 20 == 0) {
-            spawnCeremonyFireworks(server);
-        }
-
-        // 5秒後（100tick）: 最終結果をチャットに表示
-        if (endCeremonyTick == 100) {
-            List<GameTeam> ranked = teamManager.getTeamsRanked();
-            StringBuilder sb = new StringBuilder("§6=== 最終結果 ===\n");
-            for (int i = 0; i < ranked.size(); i++) {
-                GameTeam t = ranked.get(i);
-                sb.append("§f").append(i + 1).append("位 ")
-                        .append(t.getColor()).append(t.getDisplayName())
-                        .append("§f: ").append(NumberFormat.getInstance().format(t.getTotalScore()))
-                        .append(" pt\n");
-            }
-            sb.append("§6================");
-            announcements.broadcast(server, sb.toString());
-        }
-
-        // 15秒後（300tick）: セレモニー終了
-        if (endCeremonyTick >= 300) {
-            endCeremonyTick = -1;
-            // 移動制限エフェクトを除去
-            for (ServerPlayer player : server.getPlayerList().getPlayers()) {
-                player.removeEffect(MobEffects.SLOWNESS);
-                player.removeEffect(MobEffects.MINING_FATIGUE);
-                player.removeEffect(MobEffects.JUMP_BOOST);
-            }
-            timer.reset();
-            ChaosRaidRace.LOGGER.info("ゲーム終了セレモニーが完了しました");
-        }
-    }
-
-    /**
-     * セレモニー用の花火を打ち上げる。
-     */
-    private void spawnCeremonyFireworks(MinecraftServer server) {
-        ServerLevel level = server.overworld();
-        // エンドにプレイヤーがいる場合はエンドに打ち上げ
-        ServerLevel end = server.getLevel(net.minecraft.world.level.Level.END);
-        ServerLevel targetLevel = (end != null && finalPhaseManager.isActive()) ? end : level;
-
-        java.util.Random rng = new java.util.Random();
-        int[] colors = {0xFF0000, 0x00FF00, 0x0000FF, 0xFFFF00, 0xFF00FF, 0x00FFFF, 0xFFFFFF};
-
-        for (int i = 0; i < 5; i++) {
-            double x = rng.nextDouble() * 40 - 20;
-            double z = rng.nextDouble() * 40 - 20;
-
-            FireworkExplosion explosion = new FireworkExplosion(
-                    FireworkExplosion.Shape.LARGE_BALL,
-                    it.unimi.dsi.fastutil.ints.IntList.of(colors[rng.nextInt(colors.length)]),
-                    it.unimi.dsi.fastutil.ints.IntList.of(colors[rng.nextInt(colors.length)]),
-                    true, true);
-
-            ItemStack fireworkStack = new ItemStack(Items.FIREWORK_ROCKET);
-            fireworkStack.set(DataComponents.FIREWORKS,
-                    new Fireworks(1, List.of(explosion)));
-
-            FireworkRocketEntity rocket = new FireworkRocketEntity(
-                    targetLevel, x, 70.0, z, fireworkStack);
-            targetLevel.addFreshEntity(rocket);
-        }
+    private void stopSubsystems(MinecraftServer server, boolean natural) {
+        chaosRuleManager.stopAll(server, natural);
+        missionManager.reset();
+        mobSpawnManager.disable();
+        mobSpawnManager.discardAll();
+        bossManager.killCurrentBoss();
+        supplyDropManager.reset(server);
+        vaultRaidManager.reset();
+        if (finalPhaseManager.isActive()) finalPhaseManager.disableKeepInventory(server);
+        finalPhaseManager.reset();
+        wardenSpawnDelay = -1;
     }
 
     /**
@@ -383,22 +400,24 @@ public final class GameManager {
     }
 
     /**
-     * 全リセットする。
+     * チーム編成を残して、進行とスコアをリセットする。
      */
     public void resetGame(MinecraftServer server) {
+        stopSubsystems(server, false);
+        ceremony.cancel();
         timer.reset();
-        teamManager.resetAll();
-        chaosRuleManager.stopAll(server);
-        bossManager.killCurrentBoss();
-        mobSpawnManager.disable();
-        mobSpawnManager.resetCount();
-        finalPhaseManager.reset();
+        teamManager.resetScores();
+        scoreManager.reset();
+        pvpManager.reset();
+        respawnTicks.clear();
+        pendingRespawns.clear();
+        highlights.reset();
         disconnectManager.reset();
+        scoreboardDisplay.setGlitchMode(false);
         scoreboardDisplay.remove(server);
+        teamSync.remove(server);
         bossBarManager.reset();
         lastPhase = GamePhase.WAITING;
-        wardenSpawnDelay = -1;
-        endCeremonyTick = -1;
         ChaosRaidRace.LOGGER.info("ゲームをリセットしました");
     }
 
@@ -428,12 +447,14 @@ public final class GameManager {
      * Warden前兆演出チェック（T-5:00, T-3:00）。
      */
     private void checkWardenPreSpawn(MinecraftServer server) {
-        // T-5:00（75分）: 警告チャット
-        if (timer.justReachedMinute(75)) {
+        if (GameConfig.BOSS_SPAWN_MINUTES.length < 3) return;
+        int warden = GameConfig.BOSS_SPAWN_MINUTES[2];
+        // T-5:00: 警告チャット
+        if (timer.justReachedMinute(warden - 5)) {
             announcements.broadcast(server, "§4§l【最終警告】地の底から何かが来る...");
         }
-        // T-3:00（77分）: 地鳴りSE
-        if (timer.justReachedMinute(77)) {
+        // T-3:00: 地鳴りSE
+        if (timer.justReachedMinute(warden - 3)) {
             announcements.broadcast(server, "§4§l地面が揺れている...");
             for (ServerPlayer player : server.getPlayerList().getPlayers()) {
                 player.connection.send(new ClientboundSoundPacket(
@@ -449,13 +470,13 @@ public final class GameManager {
      */
     private void showMidScoreReport(MinecraftServer server) {
         List<GameTeam> ranked = teamManager.getTeamsRanked();
-        StringBuilder sb = new StringBuilder("§6=== 中間スコア発表（60分経過）===\n");
+        StringBuilder sb = new StringBuilder("§6=== 中間スコア発表（" + timer.getElapsedMinutes() + "分経過）===\n");
         for (int i = 0; i < ranked.size(); i++) {
             GameTeam t = ranked.get(i);
             sb.append(i + 1).append("位 ").append(t.getColor())
                     .append(t.getDisplayName()).append("§f: ")
                     .append(NumberFormat.getInstance().format(t.getTotalScore())).append(" pt");
-            if (i == ranked.size() - 1) {
+            if (t == teamManager.getLowestScoreTeam().orElse(null)) {
                 sb.append("  ← 最下位チームに救済発動");
             }
             sb.append("\n");
@@ -465,12 +486,12 @@ public final class GameManager {
         announcements.showMidScoreReport(server, sb.toString());
 
         // 最下位救済
-        if (!ranked.isEmpty()) {
-            GameTeam lowest = ranked.getLast();
+        teamManager.getLowestScoreTeam().ifPresent(lowest -> {
             lowest.activateUnderdog(GameConfig.UNDERDOG_USE_LIMIT);
-            announcements.broadcast(server,
-                    "§a[最下位救済] " + lowest.getDisplayName() + "にショップ半額券を付与！（2回まで）");
-        }
+            announcements.broadcast(server, "§a[最下位救済] " + lowest.getDisplayName()
+                    + "にショップ半額券を付与！（トーテム・強化系のみ / " + GameConfig.UNDERDOG_USE_LIMIT
+                    + "回まで / 次のルールまで）");
+        });
     }
 
     /**
@@ -487,6 +508,14 @@ public final class GameManager {
             bossBarManager.updateMainBar(phase, timer.formatTime(), timer.formatRemainingTime(), progress);
         }
 
+        // ルールBar更新
+        String next = chaosRuleManager.getNextRuleNames();
+        if (phase == GamePhase.FINAL || next.isEmpty()) {
+            bossBarManager.updateRuleBar(chaosRuleManager.getActiveRules(), chaosRuleManager.getSecondsUntilChange());
+        } else {
+            bossBarManager.showPreview(next, chaosRuleManager.getSecondsUntilChange());
+        }
+
         // サイドバー更新
         scoreboardDisplay.update(server, timer.formatTime());
     }
@@ -497,21 +526,12 @@ public final class GameManager {
     private void distributeInitialItems(ServerPlayer player) {
         player.getInventory().add(new ItemStack(Items.IRON_SWORD));
         player.getInventory().add(new ItemStack(Items.BOW));
-        player.getInventory().add(new ItemStack(Items.ARROW, 32));
+        PlayerUtil.giveArrows(player, CompetitiveConfig.initialArrows);
         player.getInventory().add(new ItemStack(Items.IRON_HELMET));
         player.getInventory().add(new ItemStack(Items.IRON_CHESTPLATE));
         player.getInventory().add(new ItemStack(Items.IRON_LEGGINGS));
         player.getInventory().add(new ItemStack(Items.IRON_BOOTS));
         player.getInventory().add(new ItemStack(Items.COOKED_BEEF, 16));
         player.getInventory().add(new ItemStack(Items.TORCH, 32));
-    }
-
-    /**
-     * カオスルールの「ハッピーモブ」倍率をScoreManagerに反映する。
-     */
-    public void syncHappyMobMultiplier() {
-        boolean happyMobActive = chaosRuleManager.getActiveRules().stream()
-                .anyMatch(r -> r.getId().equals("happy_mob"));
-        scoreManager.setHappyMobActive(happyMobActive);
     }
 }

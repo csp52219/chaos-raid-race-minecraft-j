@@ -41,4 +41,10 @@ public interface ChaosRule {
      * ルールを終了する。
      */
     void deactivate(MinecraftServer server);
+
+    /**
+     * 時間どおりにルールが終わったときの処理。
+     * GMによるスキップやリセットでは呼ばれない。{@link #deactivate} の直前に呼ばれる。
+     */
+    default void onNaturalEnd(MinecraftServer server) {}
 }

@@ -5,6 +5,7 @@ import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.effect.MobEffects;
+import net.minecraft.world.entity.Mob;
 
 /**
  * 「透視能力に目覚めた」ルール。
@@ -58,6 +59,13 @@ public final class GlowingRule implements ChaosRule {
             if (!player.hasEffect(MobEffects.GLOWING)) {
                 player.addEffect(new MobEffectInstance(
                         MobEffects.GLOWING, 200, 0, false, false));
+            }
+            // 近くのMobも光らせる
+            if (player.tickCount % 40 == 0) {
+                for (Mob mob : player.level().getEntitiesOfClass(Mob.class,
+                        player.getBoundingBox().inflate(48))) {
+                    mob.addEffect(new MobEffectInstance(MobEffects.GLOWING, 100, 0, false, false));
+                }
             }
         }
     }

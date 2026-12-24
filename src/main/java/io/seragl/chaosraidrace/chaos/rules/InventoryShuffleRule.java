@@ -35,9 +35,12 @@ public final class InventoryShuffleRule implements ChaosRule {
     public void tick(MinecraftServer server) { /* 終了時に処理 */ }
 
     @Override
-    public void deactivate(MinecraftServer server) {
+    public void deactivate(MinecraftServer server) { /* 途中終了時は入れ替えない */ }
+
+    @Override
+    public void onNaturalEnd(MinecraftServer server) {
         List<ServerPlayer> players = new ArrayList<>(server.getPlayerList().getPlayers());
-        players.removeIf(p -> p.isSpectator() || p.isCreative());
+        players.removeIf(p -> p.isSpectator() || p.isCreative() || p.isDeadOrDying());
         if (players.size() < 2) return;
 
         // 全プレイヤーのインベントリを収集
